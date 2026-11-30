@@ -17,6 +17,9 @@ Usage:
   toisanese_say.py --engine clips "一二三"
   toisanese_say.py --gap 0.15 --engine clips "一 二 三"   # slower, for teaching
 
+Missing clips: about 50 list entries have no .gsm (mostly spelling variants such as uu/aou);
+see resolve(). When the text needs one, the default switches to the clips engine.
+
 Written 2026-10-18 (arm64 rebuild). Needs: sox (brew), afplay (macOS);
 optional: opencc-python-reimplemented (pip) for traditional->simplified fallback.
 """
@@ -98,7 +101,67 @@ def symbols_for(text, chars, phrases, maxlen=4):
             i += 1
 
 
-def synth_clips(text, chars, phrases, out, gap, pause):
+# --- Missing-clip fallbacks (added 2026-11-29, chinese-study) ------------------------------
+# About 50 symbols in toisanese_list have no .gsm clip, so both engines skip them silently.
+# Most are spelling variants, not missing sounds:
+#  - Stephen Li's vowel IPA [əu] is spelled "aou" in the clips but "uu" in some entries
+#    (頭 huu22 = clip haou22). Every uu syllable checked has an aou clip.
+#  - a few entries use j- where the clips use dz- (仲 jung32 = dzung32), or heing for hein.
+# Syllabic m exists only as m55; other tones of 唔 (m22 etc.) are made by pitch-shifting it.
+# Pitch targets in semitones relative to tone 55 (start, end); a rough guess, not measured.
+TONE_SEMITONES = {"55": (0, 0), "33": (-4, -4), "22": (-6, -6), "32": (-4, -7), "21": (-6, -9)}
+SLIPS = {"heing": "hein"}
+
+
+def _split(sym):
+    i = len(sym)
+    while i and sym[i - 1].isdigit():
+        i -= 1
+    return sym[:i], sym[i:]
+
+
+def resolve(sym):
+    """Return (clip_path, semitones) for a symbol, or None. semitones is None for an exact clip."""
+    def have(s):
+        p = os.path.join(CLIPS, s + ".gsm")
+        return p if os.path.exists(p) else None
+    if have(sym):
+        return have(sym), None
+    base, tone = _split(sym)
+    cands = []
+    if "uu" in base:
+        cands.append(base.replace("uu", "aou"))
+    if base.startswith("j"):
+        cands.append("dz" + base[1:])
+    if base in SLIPS:
+        cands.append(SLIPS[base])
+    for c in cands:
+        if have(c + tone):
+            return have(c + tone), (0, 0)
+    if base == "m" and tone in TONE_SEMITONES and have("m55"):
+        return have("m55"), TONE_SEMITONES[tone]
+    return None
+
+
+def _shifted(clip, semis, td, n):
+    """Write a pitch-shifted copy of clip (start, end semitones; a glide if they differ)."""
+    out = os.path.join(td, f"shift{n}.wav")
+    start, end = semis
+    fx = ["pitch", str(start * 100)]
+    if end != start:
+        dur = float(subprocess.run(["soxi", "-D", clip], capture_output=True, text=True).stdout or 0.4)
+        fx += ["bend", f"{dur * 0.25:.3f},{(end - start) * 100},{dur * 0.6:.3f}"]
+    subprocess.run(["sox", clip, "-r", "8000", "-c", "1", "-b", "16", out, *fx], check=True)
+    return out
+
+
+def needs_fallback(text, chars, phrases):
+    """Symbols in text that have no exact clip (the Ekho binary would skip them)."""
+    return [s for s in symbols_for(text, chars, phrases)
+            if s is not None and not os.path.exists(os.path.join(CLIPS, s + ".gsm"))]
+
+
+def synth_clips(text, chars, phrases, out, gap, pause, speed=0):
     with tempfile.TemporaryDirectory() as td:
         silence_gap = os.path.join(td, "gap.wav")
         silence_pause = os.path.join(td, "pause.wav")
@@ -111,10 +174,13 @@ def synth_clips(text, chars, phrases, out, gap, pause):
                 if parts:
                     parts.append(silence_pause)
                 continue
-            clip = os.path.join(CLIPS, sym + ".gsm")
-            if not os.path.exists(clip):
+            found = resolve(sym)
+            if not found:
                 nosound.append(sym)
                 continue
+            clip, semis = found
+            if semis and semis != (0, 0):
+                clip = _shifted(clip, semis, td, len(parts))
             if parts and gap > 0 and parts[-1] != silence_pause:
                 parts.append(silence_gap)
             parts.append(clip)
@@ -122,7 +188,8 @@ def synth_clips(text, chars, phrases, out, gap, pause):
             print("no clip file for: " + " ".join(nosound), file=sys.stderr)
         if not parts:
             sys.exit("nothing to say")
-        subprocess.run(["sox", *parts, "-r", "8000", "-c", "1", "-b", "16", out], check=True)
+        tempo = ["tempo", "-s", f"{1 + speed / 100:.2f}"] if speed else []
+        subprocess.run(["sox", *parts, "-r", "8000", "-c", "1", "-b", "16", out, *tempo], check=True)
 
 
 def synth_ekho(text, out, speed):
@@ -158,8 +225,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("text")
     ap.add_argument("-o", "--output", default=os.path.join(tempfile.gettempdir(), "toisanese.wav"))
-    ap.add_argument("--engine", choices=["ekho", "clips"],
-                    default="ekho" if os.access(EKHO, os.X_OK) else "clips")
+    ap.add_argument("--engine", choices=["ekho", "clips"], default=None,
+                    help="default: ekho if built, but clips when the text needs a missing-clip fallback")
     ap.add_argument("--gap", type=float, default=0.0, help="clips engine: seconds of silence between syllables")
     ap.add_argument("--pause", type=float, default=0.3, help="clips engine: seconds of silence at punctuation/spaces")
     ap.add_argument("-s", "--speed", type=int, default=0, help="ekho engine: delta speed -50..300 (percent)")
@@ -169,6 +236,9 @@ def main():
     ap.add_argument("--model", default=os.environ.get("TOISANESE_LLM", "gemma4:latest"),
                     help="llm model for --en (default: $TOISANESE_LLM or gemma4:latest, a local Ollama model)")
     a = ap.parse_args()
+    a.engine_set = a.engine is not None
+    if a.engine is None:
+        a.engine = "ekho" if os.access(EKHO, os.X_OK) else "clips"
 
     if a.en:
         a.text = translate_english(a.text, a.model)
@@ -181,12 +251,18 @@ def main():
     if missing:
         print("NO Toisanese entry (skipped): " + " ".join(missing), file=sys.stderr)
 
+    if a.engine == "ekho" and not a.engine_set:
+        gaps = needs_fallback(text, chars, phrases)
+        if gaps:
+            print("Ekho has no clip for " + " ".join(gaps) + "; using the clips engine with fallbacks",
+                  file=sys.stderr)
+            a.engine = "clips"
     if a.engine == "ekho":
         synth_ekho(text, a.output, a.speed)
     else:
         if not shutil.which("sox"):
             sys.exit("sox not found: brew install sox")
-        synth_clips(text, chars, phrases, a.output, a.gap, a.pause)
+        synth_clips(text, chars, phrases, a.output, a.gap, a.pause, a.speed)
 
     dur = subprocess.run(["soxi", "-D", a.output], capture_output=True, text=True).stdout.strip()
     print(f"{a.output}  {dur} s  (engine: {a.engine})", file=sys.stderr)
